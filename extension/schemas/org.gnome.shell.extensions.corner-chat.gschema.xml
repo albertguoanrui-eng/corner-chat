@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.corner-chat" path="/org/gnome/shell/extensions/corner-chat/">
+    <key name="toggle-chat" type="as">
+      <default>['&lt;Control&gt;&lt;Alt&gt;j']</default>
+      <summary>隐藏或打开角聊</summary>
+    </key>
+    <key name="corner" type="u">
+      <range min="0" max="3"/>
+      <default>0</default>
+      <summary>屏幕角落</summary>
+    </key>
+  </schema>
+</schemalist>
