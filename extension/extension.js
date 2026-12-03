@@ -12,6 +12,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const SERVICE = 'io.github.CornerChat';
 const PATH = '/io/github/CornerChat';
 const KEY = 'toggle-chat';
+const AUTO_HIDE_DELAY_MS = 450;
 
 function column(style_class = '') {
     return new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style_class});
@@ -48,8 +49,15 @@ function scroll(child) {
 }
 
 function entry(hint_text, text = '') {
-    return new St.Entry({hint_text, text, can_focus: true, x_expand: true,
+    const field = new St.Entry({hint_text, text, can_focus: true, x_expand: true,
         style_class: 'corner-chat-entry'});
+    field.connect('button-press-event', (_actor, event) => {
+        // The entry's padding belongs to the outer widget, not the editable text.
+        if (event.get_button() === Clutter.BUTTON_PRIMARY)
+            field.clutter_text.grab_key_focus();
+        return Clutter.EVENT_PROPAGATE;
+    });
+    return field;
 }
 
 export default class CornerChat extends Extension {
@@ -66,6 +74,7 @@ export default class CornerChat extends Extension {
         this._syncing = false;
         this._busy = false;
         this._scrollIdle = 0;
+        this._autoHide = 0;
         this._generation = (this._generation ?? 0) + 1;
 
         this._root = column('corner-chat');
@@ -97,6 +106,8 @@ export default class CornerChat extends Extension {
 
     disable() {
         this._generation++;
+        this._mode = 'hidden';
+        this._cancelAutoHide();
         if (this._poll)
             GLib.Source.remove(this._poll);
         this._poll = 0;
@@ -128,6 +139,18 @@ export default class CornerChat extends Extension {
         this._root.add_child(this._pill);
 
         this._panel = column('corner-chat-panel');
+        this._panel.reactive = true;
+        this._panel.track_hover = true;
+        this._panel.connect('notify::hover', () => {
+            this._cancelAutoHide();
+            if (this._mode !== 'open' || this._panel.hover)
+                return;
+            this._autoHide = GLib.timeout_add(GLib.PRIORITY_DEFAULT, AUTO_HIDE_DELAY_MS, () => {
+                this._autoHide = 0;
+                this._setMode('pill');
+                return GLib.SOURCE_REMOVE;
+            });
+        });
         const header = new St.BoxLayout({style_class: 'corner-chat-header'});
         this._back = iconButton('go-previous-symbolic', '会话列表', () => this._go('list'));
         header.add_child(this._back);
@@ -173,8 +196,10 @@ export default class CornerChat extends Extension {
             }
             this._render();
         }
-        if (wasOpen && mode !== 'open')
+        if (wasOpen && mode !== 'open') {
+            this._cancelAutoHide();
             this._returnFocus();
+        }
         this._root.visible = mode !== 'hidden';
         this._panel.visible = mode === 'open';
         this._pill.visible = mode === 'pill';
@@ -184,6 +209,12 @@ export default class CornerChat extends Extension {
             this._showLatest();
             this._refresh();
         }
+    }
+
+    _cancelAutoHide() {
+        if (this._autoHide)
+            GLib.Source.remove(this._autoHide);
+        this._autoHide = 0;
     }
 
     _returnFocus() {
