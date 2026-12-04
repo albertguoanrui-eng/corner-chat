@@ -45,9 +45,9 @@ function button(caption, handler, style = '') {
     return actor;
 }
 
-function iconButton(icon_name, accessible_name, handler) {
+function iconButton(icon_name, accessible_name, handler, style = '') {
     const actor = new St.Button({child: new St.Icon({icon_name, icon_size: 16}),
-        accessible_name, can_focus: true, style_class: 'corner-chat-icon-button'});
+        accessible_name, can_focus: true, style_class: `corner-chat-icon-button ${style}`});
     actor.connect('clicked', handler);
     return actor;
 }
@@ -108,6 +108,9 @@ export default class CornerChat extends Extension {
         });
         this._buildFrame();
         Main.layoutManager.addTopChrome(this._root, {trackFullscreen: false});
+        const appearance = St.Settings.get();
+        this._appearanceSignal = appearance.connect('notify::color-scheme', () => this._applyAppearance());
+        this._applyAppearance();
         this._cornerSignal = this._settings.connect('changed::corner', () => {
             this._settings.reset(POSITION_KEY);
             this._place();
@@ -153,6 +156,7 @@ export default class CornerChat extends Extension {
         Main.wm.removeKeybinding(KEY);
         this._settings.disconnect(this._cornerSignal);
         this._settings.disconnect(this._positionSignal);
+        St.Settings.get().disconnect(this._appearanceSignal);
         Main.layoutManager.disconnect(this._monitorSignal);
         global.display.disconnect(this._areaSignal);
         global.stage.disconnect(this._escapeSignal);
@@ -198,6 +202,7 @@ export default class CornerChat extends Extension {
         this._back = iconButton('go-previous-symbolic', '会话列表', () => this._go('list'));
         header.add_child(this._back);
         this._title = label('角聊', 'corner-chat-title');
+        this._title.x_align = Clutter.ActorAlign.START;
         this._title.y_align = Clutter.ActorAlign.CENTER;
         const titleArea = new St.Bin({child: this._title, x_expand: true, reactive: true});
         this._makeDraggable(titleArea);
@@ -205,15 +210,16 @@ export default class CornerChat extends Extension {
         const more = iconButton('view-more-symbolic', '更多', () => this._setOptions(!this._options.visible));
         header.add_child(more);
         header.add_child(iconButton('window-minimize-symbolic', '收起', () => this._setMode('pill')));
-        header.add_child(iconButton('window-close-symbolic', '关闭窗口', () => this._setMode('hidden')));
+        header.add_child(iconButton('window-close-symbolic', '关闭窗口', () => this._setMode('hidden'),
+            'corner-chat-close'));
         this._panel.add_child(header);
-        this._options = new St.BoxLayout({style_class: 'corner-chat-actions', visible: false});
+        this._options = new St.BoxLayout({style_class: 'corner-chat-actions corner-chat-menu', visible: false});
         this._settingsButton = button('设置', () => {
             this._setMode('pill');
             this.openPreferences();
         });
         this._options.add_child(this._settingsButton);
-        this._options.add_child(button('退出角聊', () => this._quit()));
+        this._options.add_child(button('退出角聊', () => this._quit(), 'corner-chat-exit'));
         this._panel.add_child(this._options);
         this._content = column();
         this._panel.add_child(this._content);
@@ -221,6 +227,13 @@ export default class CornerChat extends Extension {
         this._notice.hide();
         this._panel.add_child(this._notice);
         this._root.add_child(this._panel);
+    }
+
+    _applyAppearance() {
+        if (St.Settings.get().color_scheme === St.SystemColorScheme.PREFER_DARK)
+            this._root.add_style_class_name('corner-chat-dark');
+        else
+            this._root.remove_style_class_name('corner-chat-dark');
     }
 
     _makeDraggable(actor) {
@@ -345,8 +358,14 @@ export default class CornerChat extends Extension {
         const corner = this._settings.get_uint('corner');
         let width;
         if (this._mode === 'open') {
-            width = Math.min(374, area.width - 2 * EDGE_MARGIN);
-            this._scroll?.set_height(Math.max(84, Math.min(232, area.height - 170)));
+            width = Math.min(392, area.width - 2 * EDGE_MARGIN);
+            const maxScrollHeight = Math.max(84, Math.min(240, area.height - 185));
+            if (this._view === 'list') {
+                const [, listHeight] = this._list.get_preferred_height(width - 32);
+                this._scroll.set_height(Math.min(Math.max(84, listHeight), maxScrollHeight));
+            } else {
+                this._scroll?.set_height(maxScrollHeight);
+            }
         } else {
             [, width] = this._pill.get_preferred_width(-1);
         }
@@ -366,9 +385,8 @@ export default class CornerChat extends Extension {
         this._peer = peerId;
         if (view === 'thread')
             this._lastThread = peerId;
-        this._setNotice('');
         this._render();
-        this._place();
+        this._setNotice('');
         this._focus();
         this._refresh();
     }
@@ -420,32 +438,47 @@ export default class CornerChat extends Extension {
             return;
         this._listKey = key;
         this._list.destroy_all_children();
-        if (this._state.peers.length === 0)
-            this._list.add_child(label('还没有会话', 'corner-chat-empty'));
+        if (this._state.peers.length === 0) {
+            const empty = label('还没有会话', 'corner-chat-empty');
+            empty.x_align = Clutter.ActorAlign.CENTER;
+            this._list.add_child(empty);
+        }
         for (const peer of this._state.peers) {
-            const row = column('corner-chat-contact');
             const address = peer.port === 42177 ? peer.ip : `${peer.ip}:${peer.port}`;
             if (peer.status === 'paired') {
-                const title = peer.unread ? `${peer.nick}  ·  ${peer.unread} 条未读` : peer.nick;
-                row.add_child(button(title, () => this._go('thread', peer.id), 'corner-chat-contact-button'));
-                row.add_child(label(address, 'corner-chat-muted'));
-            } else {
-                const incoming = peer.status === 'incoming';
-                row.add_child(label(`${peer.nick}  ·  ${address}`, 'corner-chat-contact-name'));
-                row.add_child(label(`${incoming ? '收到邀请' : '等待接受'}  ${peer.code}`, 'corner-chat-muted'));
-                if (incoming) {
-                    const actions = new St.BoxLayout({style_class: 'corner-chat-actions'});
-                    actions.add_child(button('码一致，接受', () => this._perform(async () => {
-                        await this._request('accept', {peer: peer.id});
-                        await this._refresh();
-                        this._go('thread', peer.id);
-                    }), 'corner-chat-primary'));
-                    actions.add_child(button('拒绝', () => this._perform(async () => {
-                        await this._request('decline', {peer: peer.id});
-                        await this._refresh();
-                    })));
-                    row.add_child(actions);
-                }
+                const content = column('corner-chat-contact-details');
+                content.x_expand = true;
+                const heading = new St.BoxLayout({style_class: 'corner-chat-contact-heading'});
+                const name = label(peer.nick, 'corner-chat-contact-name');
+                name.x_expand = true;
+                heading.add_child(name);
+                if (peer.unread)
+                    heading.add_child(label(peer.unread > 99 ? '99+' : String(peer.unread), 'corner-chat-badge'));
+                content.add_child(heading);
+                content.add_child(label(address, 'corner-chat-muted'));
+                const row = new St.Button({child: content, can_focus: true, x_expand: true,
+                    style_class: 'corner-chat-contact corner-chat-contact-button',
+                    accessible_name: peer.unread ? `${peer.nick}，${peer.unread} 条未读` : peer.nick});
+                row.connect('clicked', () => this._go('thread', peer.id));
+                this._list.add_child(row);
+                continue;
+            }
+            const row = column('corner-chat-contact');
+            const incoming = peer.status === 'incoming';
+            row.add_child(label(`${peer.nick}  ·  ${address}`, 'corner-chat-contact-name'));
+            row.add_child(label(`${incoming ? '收到邀请' : '等待接受'}  ${peer.code}`, 'corner-chat-muted'));
+            if (incoming) {
+                const actions = new St.BoxLayout({style_class: 'corner-chat-actions'});
+                actions.add_child(button('码一致，接受', () => this._perform(async () => {
+                    await this._request('accept', {peer: peer.id});
+                    await this._refresh();
+                    this._go('thread', peer.id);
+                }), 'corner-chat-primary'));
+                actions.add_child(button('拒绝', () => this._perform(async () => {
+                    await this._request('decline', {peer: peer.id});
+                    await this._refresh();
+                })));
+                row.add_child(actions);
             }
             this._list.add_child(row);
         }
@@ -453,7 +486,7 @@ export default class CornerChat extends Extension {
 
     _buildAdd() {
         const form = column('corner-chat-form');
-        const ownAddress = label('正在读取本机地址…', 'corner-chat-muted');
+        const ownAddress = label('正在读取本机地址…', 'corner-chat-local-address');
         this._addAddress = ownAddress;
         const nick = entry('我的昵称', this._state.nick);
         const ip = entry('对方 IP，例如 192.168.1.23');
@@ -543,8 +576,8 @@ export default class CornerChat extends Extension {
             return Clutter.EVENT_STOP;
         });
         row.add_child(composer);
-        const submit = iconButton('mail-send-symbolic', '发送', send);
-        submit.y_align = Clutter.ActorAlign.END;
+        const submit = iconButton('go-up-symbolic', '发送', send, 'corner-chat-send');
+        submit.y_align = Clutter.ActorAlign.CENTER;
         row.add_child(submit);
         thread.add_child(row);
         this._content.add_child(thread);

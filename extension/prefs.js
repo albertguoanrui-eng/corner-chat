@@ -13,6 +13,7 @@ function displayShortcut(accelerator) {
 export default class CornerChatPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         const settings = this.getSettings();
+        window.set_default_size(480, 320);
         const page = new Adw.PreferencesPage();
         const group = new Adw.PreferencesGroup();
         page.add(group);

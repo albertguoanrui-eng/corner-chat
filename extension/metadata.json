@@ -4,5 +4,5 @@
   "description": "通过内网 IP 配对的角落聊天窗",
   "shell-version": ["50"],
   "settings-schema": "org.gnome.shell.extensions.corner-chat",
-  "version": 4
+  "version": 5
 }
