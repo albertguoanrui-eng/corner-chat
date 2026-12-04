@@ -90,14 +90,9 @@ function scroll(child) {
 }
 
 function entry(hint_text, text = '') {
-    const field = new St.Entry({hint_text, text, can_focus: true, x_expand: true,
+    const field = new St.Entry({hint_text, text, reactive: true, can_focus: true, x_expand: true,
         style_class: 'corner-chat-entry'});
-    field.connect('button-press-event', (_actor, event) => {
-        // The entry's padding belongs to the outer widget, not the editable text.
-        if (event.get_button() === Clutter.BUTTON_PRIMARY)
-            field.clutter_text.grab_key_focus();
-        return Clutter.EVENT_PROPAGATE;
-    });
+    field.set_cursor_type(Clutter.CursorType.TEXT);
     return field;
 }
 
@@ -140,6 +135,20 @@ export default class CornerChat extends Extension {
         });
         this._buildFrame();
         Main.layoutManager.addTopChrome(this._root, {trackFullscreen: false});
+        this._entryClickFilter = Clutter.Event.add_filter(null, (event, actor) => {
+            if (this._mode !== 'open' || event.type() !== Clutter.EventType.BUTTON_PRESS ||
+                event.get_button() !== Clutter.BUTTON_PRIMARY || !actor ||
+                !this._panel.contains(actor) || global.stage.get_grab_actor())
+                return Clutter.EVENT_PROPAGATE;
+            // Set keyboard focus before the press is queued for actor dispatch. A key
+            // arriving in the same frame would otherwise still go to the Wayland window.
+            const field = actor instanceof St.Entry ? actor : actor.get_parent();
+            if (field instanceof St.Entry)
+                field.clutter_text.grab_key_focus();
+            else if (actor === this._inputBar || actor === this._inputBar?.get_parent())
+                this._focus();
+            return Clutter.EVENT_PROPAGATE;
+        });
         const appearance = St.Settings.get();
         this._appearanceSignal = appearance.connect('notify::color-scheme', () => this._applyAppearance());
         this._applyAppearance();
@@ -194,6 +203,7 @@ export default class CornerChat extends Extension {
         Main.layoutManager.disconnect(this._monitorSignal);
         global.display.disconnect(this._areaSignal);
         global.stage.disconnect(this._escapeSignal);
+        Clutter.Event.remove_filter(this._entryClickFilter);
         this._returnFocus();
         this._root.destroy();
         this._root = null;
@@ -458,6 +468,7 @@ export default class CornerChat extends Extension {
         if (this._rendered !== signature) {
             this._rendered = signature;
             this._addAddress = null;
+            this._inputBar = null;
             this._content.destroy_all_children();
             this._scroll = null;
             this._listKey = null;
@@ -620,7 +631,11 @@ export default class CornerChat extends Extension {
         adjustment.connect('notify::upper', () => this._showLatest());
         adjustment.connect('notify::page-size', () => this._showLatest());
         thread.add_child(this._scroll);
-        const row = new St.BoxLayout({style_class: 'corner-chat-compose'});
+        const row = new St.BoxLayout({style_class: 'corner-chat-compose', reactive: true});
+        const inputBar = new St.BoxLayout({style_class: 'corner-chat-input-bar', reactive: true,
+            x_expand: true, y_align: Clutter.ActorAlign.CENTER});
+        inputBar.set_cursor_type(Clutter.CursorType.TEXT);
+        this._inputBar = inputBar;
         const composer = entry('输入消息', this._drafts.get(peer) ?? '');
         this._focusTarget = composer.clutter_text;
         const text = composer.clutter_text;
@@ -628,8 +643,8 @@ export default class CornerChat extends Extension {
         text.set_line_wrap(true);
         text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR);
         text.set_max_length(2000);
-        text.connect('key-focus-in', () => row.add_style_pseudo_class('focus'));
-        text.connect('key-focus-out', () => row.remove_style_pseudo_class('focus'));
+        text.connect('key-focus-in', () => inputBar.add_style_pseudo_class('focus'));
+        text.connect('key-focus-out', () => inputBar.remove_style_pseudo_class('focus'));
         const send = () => this._perform(async () => {
             const body = composer.get_text();
             if (!body.trim())
@@ -664,13 +679,15 @@ export default class CornerChat extends Extension {
                 return;
             await this._request('offer_file', {peer, path});
             await this._refresh();
-        }));
+        }), 'corner-chat-attach');
         attach.y_align = Clutter.ActorAlign.CENTER;
         row.add_child(attach);
-        row.add_child(composer);
+        inputBar.add_child(composer);
         const submit = iconButton('go-up-symbolic', '发送', send, 'corner-chat-send');
+        submit.set_cursor_type(Clutter.CursorType.POINTER);
         submit.y_align = Clutter.ActorAlign.CENTER;
-        row.add_child(submit);
+        inputBar.add_child(submit);
+        row.add_child(inputBar);
         const updateSubmit = body => {
             const ready = Boolean(body.trim());
             submit.reactive = ready;
