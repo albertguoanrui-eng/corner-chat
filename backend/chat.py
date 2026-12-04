@@ -17,6 +17,9 @@ from uuid import uuid4
 PORT = 42177
 MAX_PACKET = 65536
 TIMEOUT = 4
+DISCOVERY_REQUEST = b'CornerChat/1?'
+DISCOVERY_REPLY = b'CornerChat/1!'
+DISCOVERY_NONCE_SIZE = 16
 LAN = tuple(map(IPv4Network, (
     '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
     '100.64.0.0/10', '127.0.0.0/8',
@@ -64,12 +67,55 @@ def pairing_code(sender, receiver, token):
     return f'{digest[:4]}-{digest[4:8]}-{digest[8:]}'
 
 
-def local_addresses():
+def local_interfaces():
     result = subprocess.run(['ip', '-j', '-4', 'address', 'show'], capture_output=True,
                             check=True, timeout=2)
-    return list(dict.fromkeys(address['local'] for interface in json.loads(result.stdout)
-                              for address in interface.get('addr_info', [])
-                              if interface['ifname'] != 'lo' and allowed_ip(address['local'])))
+    return [address for interface in json.loads(result.stdout) if interface['ifname'] != 'lo'
+            for address in interface.get('addr_info', []) if allowed_ip(address['local'])]
+
+
+def local_addresses():
+    return list(dict.fromkeys(address['local'] for address in local_interfaces()))
+
+
+def discover_devices(port):
+    interfaces = local_interfaces()
+    own_addresses = {address['local'] for address in interfaces}
+    targets = {address['broadcast'] for address in interfaces
+               if 'broadcast' in address and allowed_ip(address['broadcast'])}
+    if not targets:
+        return []
+    nonce = secrets.token_bytes(DISCOVERY_NONCE_SIZE)
+    expected = DISCOVERY_REPLY + nonce
+    devices = set()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for host in targets:
+            try:
+                sock.sendto(DISCOVERY_REQUEST + nonce, (host, port))
+            except OSError:
+                continue  # A network interface can go down during discovery.
+        end = time.monotonic() + 1.2
+        while len(devices) < 32:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            try:
+                reply, (host, reply_port) = sock.recvfrom(len(expected) + 1)
+            except TimeoutError:
+                break
+            if reply == expected and reply_port == port and host not in own_addresses and allowed_ip(host):
+                devices.add(host)
+    return sorted(devices, key=IPv4Address)
+
+
+class DiscoveryRequest(socketserver.BaseRequestHandler):
+    def handle(self):
+        packet, sock = self.request
+        if (len(packet) == len(DISCOVERY_REQUEST) + DISCOVERY_NONCE_SIZE and
+                packet.startswith(DISCOVERY_REQUEST) and allowed_ip(self.client_address[0])):
+            sock.sendto(DISCOVERY_REPLY + packet[len(DISCOVERY_REQUEST):], self.client_address)
 
 
 class LanServer(socketserver.ThreadingTCPServer):
@@ -191,6 +237,17 @@ class Chat:
             ''', (peer_id,)).fetchall()
             return {'nick': self.nick(), 'peers': peers,
                     'messages': [dict(message) for message in reversed(messages)]}
+
+    def search(self, peer_id, keyword):
+        keyword = keyword.strip()
+        if not keyword:
+            return {'messages': [], 'more': False}
+        with self.lock:
+            messages = self.db.execute('''
+                SELECT id, body, status FROM messages WHERE peer=? AND instr(lower(body), lower(?)) > 0
+                ORDER BY seq DESC LIMIT 51
+            ''', (peer_id, keyword)).fetchall()
+        return {'messages': [dict(message) for message in messages[:50]], 'more': len(messages) > 50}
 
     def request_pair(self, address):
         host, port = endpoint(address)

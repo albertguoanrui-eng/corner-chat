@@ -102,6 +102,8 @@ export default class CornerChat extends Extension {
                 return Clutter.EVENT_PROPAGATE;
             if (this._options.visible)
                 this._setOptions(false);
+            else if (this._view === 'search')
+                this._go('thread', this._peer);
             else
                 this._setMode('pill');
             return Clutter.EVENT_STOP;
@@ -199,7 +201,12 @@ export default class CornerChat extends Extension {
             });
         });
         const header = new St.BoxLayout({style_class: 'corner-chat-header'});
-        this._back = iconButton('go-previous-symbolic', '会话列表', () => this._go('list'));
+        this._back = iconButton('go-previous-symbolic', '返回', () => {
+            if (this._view === 'search')
+                this._go('thread', this._peer);
+            else
+                this._go('list');
+        });
         header.add_child(this._back);
         this._title = label('角聊', 'corner-chat-title');
         this._title.x_align = Clutter.ActorAlign.START;
@@ -207,6 +214,9 @@ export default class CornerChat extends Extension {
         const titleArea = new St.Bin({child: this._title, x_expand: true, reactive: true});
         this._makeDraggable(titleArea);
         header.add_child(titleArea);
+        this._searchButton = iconButton('system-search-symbolic', '搜索聊天记录',
+            () => this._go('search', this._peer));
+        header.add_child(this._searchButton);
         const more = iconButton('view-more-symbolic', '更多', () => this._setOptions(!this._options.visible));
         header.add_child(more);
         header.add_child(iconButton('window-minimize-symbolic', '收起', () => this._setMode('pill')));
@@ -393,12 +403,14 @@ export default class CornerChat extends Extension {
 
     _render() {
         const peer = this._state.peers.find(item => item.id === this._peer);
-        if (this._view === 'thread' && !peer) {
+        const chatView = this._view === 'thread' || this._view === 'search';
+        if (chatView && !peer) {
             this._view = 'list';
             this._peer = '';
         }
         this._back.visible = this._view !== 'list';
-        this._title.text = this._view === 'thread' ? peer.nick :
+        this._searchButton.visible = this._view === 'thread';
+        this._title.text = chatView && peer ? peer.nick :
             this._view === 'add' ? '添加联系人' : '角聊';
         const signature = `${this._view}:${this._peer}`;
         if (this._rendered !== signature) {
@@ -413,6 +425,8 @@ export default class CornerChat extends Extension {
                 this._buildAdd();
             else if (this._view === 'thread')
                 this._buildThread();
+            else if (this._view === 'search')
+                this._buildSearch();
             else
                 this._buildList();
         }
@@ -503,6 +517,10 @@ export default class CornerChat extends Extension {
         nick.clutter_text.connect('activate', saveName);
         form.add_child(profile);
         form.add_child(ip);
+        const actions = new St.BoxLayout({style_class: 'corner-chat-actions'});
+        const devices = column('corner-chat-list');
+        const deviceScroll = scroll(devices);
+        deviceScroll.hide();
         const pair = () => this._perform(async () => {
             const name = nick.get_text();
             if (name !== this._state.nick)
@@ -510,7 +528,27 @@ export default class CornerChat extends Extension {
             await this._request('pair', {address: ip.get_text()});
             this._go('list');
         });
-        form.add_child(button('发送邀请', pair, 'corner-chat-primary'));
+        actions.add_child(button('发送邀请', pair, 'corner-chat-primary'));
+        actions.add_child(button('发现附近设备', () => this._perform(async () => {
+            this._setNotice('正在发现附近设备…');
+            const {addresses, port} = await this._request('discover', {});
+            if (this._addAddress !== ownAddress)
+                return;
+            devices.destroy_all_children();
+            deviceScroll.visible = addresses.length > 0;
+            for (const host of addresses) {
+                const endpoint = port === 42177 ? host : `${host}:${port}`;
+                devices.add_child(button(endpoint, () => {
+                    ip.set_text(endpoint);
+                    ip.clutter_text.grab_key_focus();
+                }));
+            }
+            const [, height] = devices.get_preferred_height(this._root.width - 32);
+            deviceScroll.set_height(Math.min(122, height));
+            this._setNotice(addresses.length ? '' : '未发现附近设备。');
+        })));
+        form.add_child(actions);
+        form.add_child(deviceScroll);
         ip.clutter_text.connect('activate', pair);
         this._content.add_child(form);
         this._focusTarget = ip.clutter_text;
@@ -590,26 +628,81 @@ export default class CornerChat extends Extension {
             return;
         this._messageKey = key;
         this._messages.destroy_all_children();
-        for (const message of messages) {
-            const incoming = ['unread', 'received'].includes(message.status);
-            const group = column('corner-chat-message');
-            group.x_align = incoming ? Clutter.ActorAlign.START : Clutter.ActorAlign.END;
-            this._messages.add_child(group);
-            const bubble = label(message.body, incoming ? 'corner-chat-bubble' :
-                'corner-chat-bubble corner-chat-bubble-out');
-            group.add_child(bubble);
-            const [, naturalWidth] = bubble.get_preferred_width(-1);
-            bubble.set_width(Math.min(260, naturalWidth));
-            if (message.status === 'failed') {
-                group.add_child(button('发送失败 · 重发', () => this._perform(async () => {
-                    await this._request('send', {peer: this._peer, retry: message.id});
-                    await this._refresh();
-                }), 'corner-chat-retry'));
-            } else if (message.status === 'sending') {
-                group.add_child(label('正在发送', 'corner-chat-muted'));
-            }
-        }
+        for (const message of messages)
+            this._addMessage(this._messages, message, this._peer);
         this._showLatest();
+    }
+
+    _buildSearch() {
+        const peer = this._peer;
+        const search = column('corner-chat-list-content');
+        const controls = new St.BoxLayout({style_class: 'corner-chat-actions'});
+        const input = entry('搜索聊天记录');
+        const text = input.clutter_text;
+        const status = label('', 'corner-chat-muted');
+        status.hide();
+        const results = column('corner-chat-messages');
+        this._scroll = scroll(results);
+        const find = () => this._perform(async () => {
+            const keyword = input.get_text().trim();
+            const {messages, more} = keyword ? await this._request('search', {peer, keyword}) :
+                {messages: [], more: false};
+            if (this._focusTarget !== text)
+                return;
+            results.destroy_all_children();
+            for (const message of messages)
+                this._addMessage(results, message);
+            this._scroll.vadjustment.set_value(0);
+            status.visible = Boolean(keyword);
+            status.text = more ? '显示最近 50 条匹配' : messages.length ?
+                `${messages.length} 条匹配` : '未找到匹配的消息';
+            this._place();
+        });
+        controls.add_child(input);
+        controls.add_child(iconButton('system-search-symbolic', '搜索', find));
+        text.connect('activate', find);
+        search.add_child(controls);
+        search.add_child(status);
+        search.add_child(this._scroll);
+        this._content.add_child(search);
+        this._focusTarget = text;
+    }
+
+    _addMessage(container, message, retryPeer = '') {
+        const incoming = ['unread', 'received'].includes(message.status);
+        const group = column('corner-chat-message');
+        group.x_align = incoming ? Clutter.ActorAlign.START : Clutter.ActorAlign.END;
+        container.add_child(group);
+        const row = new St.BoxLayout({style_class: 'corner-chat-message-line', reactive: true, track_hover: true});
+        const bubble = label(message.body, incoming ? 'corner-chat-bubble' :
+            'corner-chat-bubble corner-chat-bubble-out');
+        const copy = iconButton('edit-copy-symbolic', '复制消息', () => {
+            St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, message.body);
+            copy.child.icon_name = 'object-select-symbolic';
+            copy.accessible_name = '已复制';
+        }, 'corner-chat-copy');
+        copy.opacity = 0;
+        copy.y_align = Clutter.ActorAlign.CENTER;
+        const updateCopy = () => { copy.opacity = row.hover || copy.has_key_focus() ? 255 : 0; };
+        row.connect('notify::hover', updateCopy);
+        copy.connect('key-focus-in', updateCopy);
+        copy.connect('key-focus-out', updateCopy);
+        if (!incoming)
+            row.add_child(copy);
+        row.add_child(bubble);
+        if (incoming)
+            row.add_child(copy);
+        group.add_child(row);
+        const [, naturalWidth] = bubble.get_preferred_width(-1);
+        bubble.set_width(Math.min(260, naturalWidth));
+        if (retryPeer && message.status === 'failed') {
+            group.add_child(button('发送失败 · 重发', () => this._perform(async () => {
+                await this._request('send', {peer: retryPeer, retry: message.id});
+                await this._refresh();
+            }), 'corner-chat-retry'));
+        } else if (retryPeer && message.status === 'sending') {
+            group.add_child(label('正在发送', 'corner-chat-muted'));
+        }
     }
 
     _showLatest() {
@@ -702,7 +795,7 @@ export default class CornerChat extends Extension {
         const generation = this._generation;
         const peer = this._peer;
         try {
-            const state = await this._request('snapshot', {peer, read: this._mode === 'open'});
+            const state = await this._request('snapshot', {peer, read: this._mode === 'open' && this._view === 'thread'});
             if (generation !== this._generation)
                 return;
             const unread = state.peers.reduce((sum, item) =>

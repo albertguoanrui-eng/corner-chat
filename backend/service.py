@@ -4,10 +4,12 @@ import json
 import os
 from pathlib import Path
 import signal
+import socketserver
+from threading import Thread
 
 from gi.repository import Gio, GLib, GLibUnix
 
-from chat import Chat, ChatError, PORT, local_addresses
+from chat import Chat, ChatError, DiscoveryRequest, PORT, discover_devices, local_addresses
 
 
 NAME = 'io.github.CornerChat'
@@ -30,6 +32,13 @@ def main():
     port = int(os.environ.get('CORNER_CHAT_PORT', PORT))
     chat = Chat(directory, getpass.getuser()[:24], bind, port)
     chat.start()
+    try:
+        discovery = socketserver.UDPServer((bind, port), DiscoveryRequest)
+    except OSError:
+        discovery = None
+        print('局域网发现端口不可用。', flush=True)
+    if discovery:
+        Thread(target=discovery.serve_forever, daemon=True).start()
     pool = ThreadPoolExecutor(max_workers=4)
     loop = GLib.MainLoop()
     quit_invocation = None
@@ -39,6 +48,10 @@ def main():
             return chat.snapshot(args['peer'], args['read'])
         if action == 'profile':
             return {'addresses': local_addresses(), 'port': port}
+        if action == 'discover':
+            return {'addresses': discover_devices(port), 'port': port}
+        if action == 'search':
+            return chat.search(args['peer'], args['keyword'])
         if action == 'rename':
             nick = args['nick'].strip()
             if not 1 <= len(nick) <= 24:
@@ -83,6 +96,9 @@ def main():
                                             None, lambda *_: loop.quit())
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
     loop.run()
+    if discovery:
+        discovery.shutdown()
+        discovery.server_close()
     chat.server.shutdown()
     chat.server.server_close()
     pool.shutdown()
