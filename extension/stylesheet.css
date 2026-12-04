@@ -182,6 +182,15 @@
     padding: 4px;
 }
 
+.corner-chat-file {
+    background-color: #f5f8fd;
+    border: 1px solid #dfe6f1;
+    border-radius: 13px;
+    max-width: 270px;
+    padding: 9px 11px;
+    spacing: 6px;
+}
+
 .corner-chat-bubble {
     background-color: #e7ebf2;
     border-radius: 15px 15px 15px 6px;
@@ -265,6 +274,11 @@
 }
 
 .corner-chat-dark .corner-chat-contact {
+    border-color: #465166;
+}
+
+.corner-chat-dark .corner-chat-file {
+    background-color: #303745;
     border-color: #465166;
 }
 

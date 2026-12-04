@@ -4,7 +4,7 @@ GNOME 50 桌面上的内网单聊工具。两边都运行角聊，填对方的�
 
 ## 安装
 
-需要 GNOME Shell 50、系统 Python 3、PyGObject、OpenSSL、iproute2 和 `glib-compile-schemas`。在项目目录中运行以下命令。
+需要 GNOME Shell 50、系统 Python 3、PyGObject、OpenSSL、iproute2 和 `glib-compile-schemas`。文件选择器使用 GTK 4 的 Python 绑定。在项目目录中运行以下命令。
 
 ```bash
 /usr/bin/python3 install.py
@@ -24,6 +24,7 @@ gnome-extensions enable corner-chat@local
 7. 在「更多 → 退出角聊」中退出会停止后台收消息。联系人和聊天记录仍保留。从 GNOME 应用菜单打开「角聊」可重新启动。
 8. 在「添加联系人」点「发现附近设备」，选择地址后再发送邀请。发现使用同一内网的 UDP 广播，双方需运行支持发现的版本。
 9. 在会话里点放大镜，再输入关键词并按 `Enter`，可以查找当前联系人的本地历史。鼠标移到消息上即可点击复制图标。
+10. 在输入框旁点附件图标可发送文件。接收方点「接收」并选择保存位置，或点「拒绝」。单个文件最大 32 MiB，双方需升级到支持文件的版本。传输失败后可重试，已保存的文件可以打开所在文件夹。
 
 默认聊天使用 TCP `42177`，设备发现使用 UDP `42177`。两台电脑的内网 IP 需要能够互访。未发现对方时可手填 IP，使用自定义端口时填 `IP:端口`。
 

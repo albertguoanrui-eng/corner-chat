@@ -40,6 +40,7 @@ def main():
     if discovery:
         Thread(target=discovery.serve_forever, daemon=True).start()
     pool = ThreadPoolExecutor(max_workers=4)
+    downloads = ThreadPoolExecutor(max_workers=2)
     loop = GLib.MainLoop()
     quit_invocation = None
 
@@ -65,6 +66,14 @@ def main():
             return chat.accept(args['peer'], action == 'accept')
         if action == 'send':
             return chat.send(args['peer'], args.get('body', ''), args.get('retry', ''))
+        if action == 'offer_file':
+            return chat.offer_file(args['peer'], args.get('path', ''), args.get('retry', ''))
+        if action == 'receive_file':
+            transfer = chat.begin_receive(args['peer'], args['id'], args['path'])
+            downloads.submit(chat.receive_file, *transfer)
+            return True
+        if action == 'decline_file':
+            return chat.decline_file(args['peer'], args['id'])
         raise ChatError('未知操作。')
 
     def reply(invocation, action, payload):
@@ -84,6 +93,9 @@ def main():
         nonlocal quit_invocation
         action, payload = parameters.unpack()
         if action == 'quit':
+            if chat.receiving_files():
+                invocation.return_value(GLib.Variant('(s)', ('{"error":"文件正在接收，请完成后再退出。"}',)))
+                return
             quit_invocation = invocation
             loop.quit()
             return
@@ -102,6 +114,7 @@ def main():
     chat.server.shutdown()
     chat.server.server_close()
     pool.shutdown()
+    downloads.shutdown()
     if quit_invocation:
         quit_invocation.return_value(GLib.Variant('(s)', ('{"data":true}',)))
         conn.flush_sync(None)

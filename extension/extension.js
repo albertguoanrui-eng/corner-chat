@@ -15,6 +15,18 @@ const KEY = 'toggle-chat';
 const POSITION_KEY = 'custom-position';
 const AUTO_HIDE_DELAY_MS = 450;
 const EDGE_MARGIN = 16;
+const FILE_STATUS = {
+    offering: '正在发送邀请',
+    offered: '等待对方接收',
+    offer_failed: '发送失败',
+    available: '待接收',
+    receiving: '接收中',
+    receive_failed: '接收失败',
+    saved: '已保存',
+    declined: '已拒绝',
+    saved_remote: '对方已接收',
+    declined_remote: '对方已拒绝',
+};
 const WINDOW_INTERFACE = `<node><interface name="io.github.CornerChat.Window">
     <method name="Show"><arg type="b" direction="out"/></method>
 </interface></node>`;
@@ -86,6 +98,7 @@ export default class CornerChat extends Extension {
         this._syncing = false;
         this._busy = false;
         this._quitting = false;
+        this._chooser = null;
         this._scrollIdle = 0;
         this._autoHide = 0;
         this._drag = null;
@@ -155,6 +168,8 @@ export default class CornerChat extends Extension {
             GLib.Source.remove(this._scrollIdle);
         this._scrollIdle = 0;
         this._cancellable.cancel();
+        this._chooser?.force_exit();
+        this._chooser = null;
         Main.wm.removeKeybinding(KEY);
         this._settings.disconnect(this._cornerSignal);
         this._settings.disconnect(this._positionSignal);
@@ -613,6 +628,15 @@ export default class CornerChat extends Extension {
             }
             return Clutter.EVENT_STOP;
         });
+        const attach = iconButton('mail-attachment-symbolic', '发送文件', () => this._perform(async () => {
+            const path = await this._chooseFile('open');
+            if (!path)
+                return;
+            await this._request('offer_file', {peer, path});
+            await this._refresh();
+        }));
+        attach.y_align = Clutter.ActorAlign.CENTER;
+        row.add_child(attach);
         row.add_child(composer);
         const submit = iconButton('go-up-symbolic', '发送', send, 'corner-chat-send');
         submit.y_align = Clutter.ActorAlign.CENTER;
@@ -673,6 +697,10 @@ export default class CornerChat extends Extension {
         const group = column('corner-chat-message');
         group.x_align = incoming ? Clutter.ActorAlign.START : Clutter.ActorAlign.END;
         container.add_child(group);
+        if (message.file) {
+            this._addFileCard(group, message, retryPeer);
+            return;
+        }
         const row = new St.BoxLayout({style_class: 'corner-chat-message-line', reactive: true, track_hover: true});
         const bubble = label(message.body, incoming ? 'corner-chat-bubble' :
             'corner-chat-bubble corner-chat-bubble-out');
@@ -705,6 +733,85 @@ export default class CornerChat extends Extension {
         }
     }
 
+    _addFileCard(group, message, peer) {
+        const file = message.file;
+        const card = column('corner-chat-file');
+        const heading = new St.BoxLayout({style_class: 'corner-chat-actions'});
+        const icon = new St.Icon({icon_name: 'text-x-generic-symbolic', icon_size: 20,
+            y_align: Clutter.ActorAlign.CENTER});
+        const name = label(file.name, 'corner-chat-contact-name');
+        name.x_expand = true;
+        heading.add_child(icon);
+        heading.add_child(name);
+        card.add_child(heading);
+        const size = GLib.format_size_full(file.size, GLib.FormatSizeFlags.IEC_UNITS);
+        card.add_child(label(`${size} · ${FILE_STATUS[file.state]}`, 'corner-chat-muted'));
+        if (file.error)
+            card.add_child(label(file.error, 'corner-chat-notice'));
+        const actions = new St.BoxLayout({style_class: 'corner-chat-actions'});
+        if (peer && ['available', 'receive_failed'].includes(file.state)) {
+            const caption = file.state === 'available' ? '接收' : '重新接收';
+            actions.add_child(button(caption, () => this._perform(async () => {
+                const path = await this._chooseFile('save', file.name);
+                if (!path)
+                    return;
+                await this._request('receive_file', {peer, id: message.id, path});
+                await this._refresh();
+            }), 'corner-chat-primary'));
+            actions.add_child(button('拒绝', () => this._perform(async () => {
+                await this._request('decline_file', {peer, id: message.id});
+                await this._refresh();
+            })));
+        } else if (peer && file.state === 'offer_failed') {
+            actions.add_child(button('重试', () => this._perform(async () => {
+                await this._request('offer_file', {peer, retry: message.id});
+                await this._refresh();
+            })));
+        } else if (file.state === 'saved' && file.local_path) {
+            actions.add_child(button('打开文件夹', () => this._perform(() => {
+                const folder = Gio.File.new_for_path(file.local_path).get_parent();
+                Gio.AppInfo.launch_default_for_uri(folder.get_uri(), null);
+            })));
+        }
+        if (actions.get_n_children())
+            card.add_child(actions);
+        group.add_child(card);
+    }
+
+    async _chooseFile(operation, name = '') {
+        const executable = GLib.build_filenamev([GLib.get_user_data_dir(), 'corner-chat-program', 'choose-file']);
+        const process = Gio.Subprocess.new([executable, operation, name],
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+        const restorePanel = this._mode === 'open';
+        if (restorePanel)
+            this._setMode('pill');
+        this._chooser = process;
+        try {
+            const output = await new Promise((resolve, reject) => {
+                process.communicate_utf8_async(null, this._cancellable, (source, result) => {
+                    try {
+                        const [, stdout] = source.communicate_utf8_finish(result);
+                        if (!source.get_successful())
+                            throw new Error('无法打开文件选择器。');
+                        resolve(stdout);
+                    } catch (error) {
+                        reject(error);
+                    }
+                });
+            });
+            const result = JSON.parse(output);
+            if (result.error)
+                throw new Error(result.error);
+            return result.path;
+        } finally {
+            if (this._chooser === process) {
+                this._chooser = null;
+                if (restorePanel && this._mode === 'pill')
+                    this._setMode('open');
+            }
+        }
+    }
+
     _showLatest() {
         if (this._scrollIdle || this._mode !== 'open' || this._view !== 'thread')
             return;
@@ -731,7 +838,7 @@ export default class CornerChat extends Extension {
             Gio.DBus.session.call(SERVICE, PATH, SERVICE, 'Request',
                 new GLib.Variant('(ss)', [action, JSON.stringify(args)]), null,
                 quitting ? Gio.DBusCallFlags.NO_AUTO_START : Gio.DBusCallFlags.NONE,
-                8000, this._cancellable, (bus, result) => {
+                action === 'offer_file' ? 16000 : 8000, this._cancellable, (bus, result) => {
                     try {
                         resolve(bus.call_finish(result).deepUnpack()[0]);
                     } catch (error) {

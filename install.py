@@ -24,7 +24,11 @@ def main():
     shutil.copytree(source / 'extension', extension, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('gschemas.compiled'))
     shutil.copytree(source / 'backend', program, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns('__pycache__'))
+                    ignore=shutil.ignore_patterns('__pycache__', 'choose_file.py'))
+    file_chooser = program / 'choose-file'
+    file_chooser.write_text(f'#!{sys.executable}\n' + (source / 'backend/choose_file.py').read_text(encoding='utf-8'),
+                            encoding='utf-8')
+    file_chooser.chmod(0o700)
     subprocess.run(['glib-compile-schemas', '--strict', extension / 'schemas'], check=True)
     command = shlex.join((sys.executable, str(program / 'service.py')))
     (services / 'io.github.CornerChat.service').write_text(

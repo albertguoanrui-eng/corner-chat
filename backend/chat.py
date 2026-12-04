@@ -1,7 +1,10 @@
+from contextlib import contextmanager
 import hashlib
 import hmac
 from ipaddress import IPv4Address, IPv4Network
+from io import BufferedReader
 import json
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -12,6 +15,8 @@ import subprocess
 from threading import Lock, Thread
 import time
 from uuid import uuid4
+
+from files import CHUNK_SIZE, MAX_FILE_SIZE, FileError, save_file, stage_file, valid_name
 
 
 PORT = 42177
@@ -24,6 +29,10 @@ LAN = tuple(map(IPv4Network, (
     '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
     '100.64.0.0/10', '127.0.0.0/8',
 )))
+MESSAGE_SELECT = '''
+    SELECT m.id, m.body, m.status, a.name, a.size, a.state, a.local_path, a.error
+    FROM messages m LEFT JOIN attachments a ON m.id=a.id
+'''
 
 
 class ChatError(Exception):
@@ -47,9 +56,8 @@ def endpoint(value):
     return host, port
 
 
-def receive(sock):
-    with sock.makefile('rb') as stream:
-        line = stream.readline(MAX_PACKET + 1)
+def receive(stream):
+    line = stream.readline(MAX_PACKET + 1)
     if len(line) > MAX_PACKET or not line.endswith(b'\n'):
         raise ChatError('消息格式无效。')
     packet = json.loads(line)
@@ -60,6 +68,22 @@ def receive(sock):
 
 def transmit(sock, packet):
     sock.sendall(json.dumps(packet, ensure_ascii=False).encode() + b'\n')
+
+
+def read_reply(stream):
+    result = receive(stream)
+    if 'error' in result:
+        raise ChatError(result['error'])
+    if 'data' not in result:
+        raise ChatError('对方返回了无效的响应。')
+    return result['data']
+
+
+def message_view(row):
+    result = {field: row[field] for field in ('id', 'body', 'status')}
+    if row['name'] is not None:
+        result['file'] = {field: row[field] for field in ('name', 'size', 'state', 'local_path', 'error')}
+    return result
 
 
 def pairing_code(sender, receiver, token):
@@ -133,12 +157,19 @@ class LanRequest(socketserver.BaseRequestHandler):
         try:
             with chat.tls_server.wrap_socket(self.request, server_side=True) as sock:
                 try:
-                    data = chat.handle(self.client_address[0], receive(sock))
+                    with sock.makefile('rb') as stream:
+                        data = chat.handle(self.client_address[0], receive(stream))
                 except (ChatError, ValueError, TypeError) as error:
                     message = str(error) if isinstance(error, ChatError) else '消息格式无效。'
                     transmit(sock, {'error': message})
                 else:
-                    transmit(sock, {'data': data})
+                    if isinstance(data, BufferedReader):
+                        with data:
+                            transmit(sock, {'data': True})
+                            for chunk in iter(lambda: data.read(CHUNK_SIZE), b''):
+                                sock.sendall(chunk)
+                    else:
+                        transmit(sock, {'data': data})
         except OSError:
             return
 
@@ -146,6 +177,8 @@ class LanRequest(socketserver.BaseRequestHandler):
 class Chat:
     def __init__(self, directory, nick, bind, port):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.spool = directory / 'attachments'
+        self.spool.mkdir(mode=0o700, exist_ok=True)
         self.bind = bind
         self.port = port
         self.lock = Lock()
@@ -163,10 +196,17 @@ class Chat:
                 body TEXT NOT NULL, status TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS messages_peer ON messages (peer, seq);
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL,
+                state TEXT NOT NULL, local_path TEXT, error TEXT,
+                FOREIGN KEY (id) REFERENCES messages(id)
+            );
         ''')
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO profile VALUES (1, ?)', (nick,))
             self.db.execute("UPDATE messages SET status='failed' WHERE status='sending'")
+            self.db.execute("UPDATE attachments SET state='offer_failed' WHERE state='offering'")
+            self.db.execute("UPDATE attachments SET state='receive_failed' WHERE state='receiving'")
 
         cert, key = directory / 'cert.pem', directory / 'key.pem'
         if not cert.exists() or not key.exists():
@@ -187,7 +227,8 @@ class Chat:
         self.server.chat = self
         Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def ask(self, host, port, expected, build):
+    @contextmanager
+    def connect(self, host, port, expected):
         try:
             with socket.create_connection((host, port), timeout=TIMEOUT) as connection:
                 with self.tls_client.wrap_socket(connection) as sock:
@@ -196,15 +237,14 @@ class Chat:
                         raise ChatError('这是本机地址，请输入对方的地址。')
                     if expected and not hmac.compare_digest(peer_id, expected):
                         raise ChatError('对方的设备身份已变化，请确认地址。')
-                    transmit(sock, build(peer_id))
-                    result = receive(sock)
+                    yield sock, peer_id
         except (OSError, ValueError) as error:
             raise ChatError('无法连接对方，请检查地址和在线状态。') from error
-        if 'error' in result:
-            raise ChatError(result['error'])
-        if 'data' not in result:
-            raise ChatError('对方返回了无效的响应。')
-        return result['data']
+
+    def ask(self, host, port, expected, build):
+        with self.connect(host, port, expected) as (sock, peer_id), sock.makefile('rb') as stream:
+            transmit(sock, build(peer_id))
+            return read_reply(stream)
 
     def nick(self):
         return self.db.execute('SELECT nick FROM profile WHERE id=1').fetchone()['nick']
@@ -232,22 +272,20 @@ class Chat:
                 elif peer['status'] == 'incoming':
                     item['code'] = pairing_code(peer['id'], self.id, peer['token'])
                 peers.append(item)
-            messages = self.db.execute('''
-                SELECT id, body, status FROM messages WHERE peer=? ORDER BY seq DESC LIMIT 100
-            ''', (peer_id,)).fetchall()
+            messages = self.db.execute(MESSAGE_SELECT + ' WHERE m.peer=? ORDER BY m.seq DESC LIMIT 100',
+                                       (peer_id,)).fetchall()
             return {'nick': self.nick(), 'peers': peers,
-                    'messages': [dict(message) for message in reversed(messages)]}
+                    'messages': [message_view(message) for message in reversed(messages)]}
 
     def search(self, peer_id, keyword):
         keyword = keyword.strip()
         if not keyword:
             return {'messages': [], 'more': False}
         with self.lock:
-            messages = self.db.execute('''
-                SELECT id, body, status FROM messages WHERE peer=? AND instr(lower(body), lower(?)) > 0
-                ORDER BY seq DESC LIMIT 51
+            messages = self.db.execute(MESSAGE_SELECT + '''
+                WHERE m.peer=? AND instr(lower(m.body), lower(?)) > 0 ORDER BY m.seq DESC LIMIT 51
             ''', (peer_id, keyword)).fetchall()
-        return {'messages': [dict(message) for message in messages[:50]], 'more': len(messages) > 50}
+        return {'messages': [message_view(message) for message in messages[:50]], 'more': len(messages) > 50}
 
     def request_pair(self, address):
         host, port = endpoint(address)
@@ -325,6 +363,160 @@ class Chat:
                 self.db.execute('UPDATE messages SET status=? WHERE id=?', (status, message_id))
         return status
 
+    def attachment(self, peer_id, file_id):
+        row = self.db.execute('''
+            SELECT a.*, m.status FROM attachments a JOIN messages m ON a.id=m.id
+            WHERE a.id=? AND m.peer=?
+        ''', (file_id, peer_id)).fetchone()
+        if row is None:
+            raise ChatError('找不到这条文件消息。')
+        return row
+
+    def offer_file(self, peer_id, path='', retry_id=''):
+        with self.lock, self.db:
+            peer = self.peer(peer_id)
+            if peer['status'] != 'paired':
+                raise ChatError('请先配对。')
+            if retry_id:
+                attachment = self.attachment(peer_id, retry_id)
+                if attachment['state'] != 'offer_failed':
+                    raise ChatError('这条文件邀请已处理。')
+                if not (self.spool / retry_id).is_file():
+                    raise ChatError('本机暂存文件已不存在，请重新选择文件。')
+                self.db.execute("UPDATE attachments SET state='offering', error=NULL WHERE id=?", (retry_id,))
+        if retry_id:
+            file_id = retry_id
+            name, size, digest = (attachment[key] for key in ('name', 'size', 'digest'))
+        else:
+            source = Path(path)
+            if not source.is_absolute():
+                raise ChatError('请选择要发送的本机文件。')
+            file_id = uuid4().hex
+            staged = self.spool / file_id
+            try:
+                name, size, digest = stage_file(source, staged)
+            except (FileError, OSError) as error:
+                staged.unlink(missing_ok=True)
+                raise ChatError(str(error) if isinstance(error, FileError) else '无法读取或暂存文件。') from error
+            try:
+                with self.lock, self.db:
+                    self.db.execute("INSERT INTO messages (id, peer, body, status) VALUES (?, ?, ?, 'sent')",
+                                    (file_id, peer_id, name))
+                    self.db.execute('''
+                        INSERT INTO attachments (id, name, size, digest, state) VALUES (?, ?, ?, ?, 'offering')
+                    ''', (file_id, name, size, digest))
+                    self.db.execute('UPDATE peers SET updated=? WHERE id=?', (time.time_ns(), peer_id))
+            except sqlite3.Error as error:
+                staged.unlink(missing_ok=True)
+                raise ChatError('无法保存文件邀请。') from error
+        state, error = 'offered', None
+        try:
+            accepted = self.ask(peer['ip'], peer['port'], peer_id, lambda _: {
+                'kind': 'file-offer', 'from': self.id, 'token': peer['token'], 'id': file_id,
+                'name': name, 'size': size, 'digest': digest,
+            })
+            if accepted is not True:
+                raise ChatError('对方没有确认文件邀请。')
+        except ChatError as failure:
+            state = 'offer_failed'
+            error = '对方版本可能不支持文件，请升级后重试。' if str(failure) == '请先完成配对。' else str(failure)
+        with self.lock, self.db:
+            self.db.execute("UPDATE attachments SET state=?, error=? WHERE id=? AND state='offering'",
+                            (state, error, file_id))
+        return state
+
+    def begin_receive(self, peer_id, file_id, path):
+        destination = Path(path)
+        if not destination.is_absolute():
+            raise ChatError('请选择文件的保存位置。')
+        if destination.exists() or destination.is_symlink():
+            raise ChatError('这个位置已存在同名文件，请换一个名字。')
+        with self.lock, self.db:
+            peer = self.peer(peer_id)
+            attachment = self.attachment(peer_id, file_id)
+            if attachment['state'] not in ('available', 'receive_failed'):
+                raise ChatError('这条文件消息当前无法接收。')
+            self.db.execute("UPDATE attachments SET state='receiving', error=NULL WHERE id=?", (file_id,))
+        return peer, attachment, destination
+
+    def receive_file(self, peer, attachment, destination):
+        file_id = attachment['id']
+        try:
+            with self.connect(peer['ip'], peer['port'], peer['id']) as (sock, _), sock.makefile('rb') as stream:
+                transmit(sock, {'kind': 'file-get', 'from': self.id, 'token': peer['token'], 'id': file_id})
+                if read_reply(stream) is not True:
+                    raise ChatError('对方没有提供这个文件。')
+                save_file(stream, destination, attachment['size'], attachment['digest'])
+        except (ChatError, FileError) as error:
+            with self.lock, self.db:
+                self.db.execute("UPDATE attachments SET state='receive_failed', error=? WHERE id=?",
+                                (str(error), file_id))
+            return
+        with self.lock, self.db:
+            self.db.execute("UPDATE attachments SET state='saved', local_path=? WHERE id=?",
+                            (str(destination), file_id))
+        self.notify_file_result(peer, file_id, 'saved')
+
+    def decline_file(self, peer_id, file_id):
+        with self.lock, self.db:
+            peer = self.peer(peer_id)
+            attachment = self.attachment(peer_id, file_id)
+            if attachment['state'] not in ('available', 'receive_failed'):
+                raise ChatError('这条文件消息已处理。')
+            self.db.execute("UPDATE attachments SET state='declined', error=NULL WHERE id=?", (file_id,))
+        self.notify_file_result(peer, file_id, 'declined')
+
+    def receiving_files(self):
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM attachments WHERE state='receiving' LIMIT 1").fetchone() is not None
+
+    def notify_file_result(self, peer, file_id, outcome):
+        try:
+            self.ask(peer['ip'], peer['port'], peer['id'], lambda _: {
+                'kind': 'file-result', 'from': self.id, 'token': peer['token'], 'id': file_id, 'result': outcome,
+            })
+        except ChatError:
+            pass  # The receiver has already saved or declined locally.
+
+    def file_request(self, peer_id, kind, packet):
+        file_id = packet.get('id')
+        if not isinstance(file_id, str) or not re.fullmatch('[0-9a-f]{32}', file_id):
+            raise ChatError('文件标识无效。')
+        if kind == 'file-offer':
+            name, size, digest = (packet.get(key) for key in ('name', 'size', 'digest'))
+            if (not valid_name(name) or type(size) is not int or not 0 <= size <= MAX_FILE_SIZE or
+                    not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
+                raise ChatError('文件信息无效，单个文件最大为 32 MiB。')
+            inserted = self.db.execute('''
+                INSERT OR IGNORE INTO messages (id, peer, body, status) VALUES (?, ?, ?, 'unread')
+            ''', (file_id, peer_id, name)).rowcount
+            if inserted:
+                self.db.execute('''
+                    INSERT INTO attachments (id, name, size, digest, state) VALUES (?, ?, ?, ?, 'available')
+                ''', (file_id, name, size, digest))
+                self.db.execute('UPDATE peers SET updated=? WHERE id=?', (time.time_ns(), peer_id))
+            else:
+                self.attachment(peer_id, file_id)
+            return True
+
+        attachment = self.attachment(peer_id, file_id)
+        if kind == 'file-get':
+            if attachment['state'] not in ('offered', 'offering'):
+                raise ChatError('发送方的文件已不可接收。')
+            try:
+                return (self.spool / file_id).open('rb')
+            except OSError as error:
+                raise ChatError('发送方的文件已不可接收。') from error
+        result = packet.get('result')
+        if result not in ('saved', 'declined') or attachment['status'] != 'sent':
+            raise ChatError('无效的文件回执。')
+        state = 'saved_remote' if result == 'saved' else 'declined_remote'
+        self.db.execute('''
+            UPDATE attachments SET state=?, error=NULL WHERE id=? AND state IN ('offered','offering','offer_failed')
+        ''', (state, file_id))
+        (self.spool / file_id).unlink(missing_ok=True)
+        return True
+
     def handle(self, host, packet):
         kind, peer_id, token = (packet.get(key) for key in ('kind', 'from', 'token'))
         if not all(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
@@ -362,6 +554,8 @@ class Chat:
                 self.db.execute("INSERT OR IGNORE INTO messages (id, peer, body, status) VALUES (?, ?, ?, 'unread')",
                                 (message_id, peer_id, body))
                 self.db.execute('UPDATE peers SET updated=? WHERE id=?', (time.time_ns(), peer_id))
+            elif kind in ('file-offer', 'file-get', 'file-result') and peer['status'] == 'paired':
+                return self.file_request(peer_id, kind, packet)
             else:
                 raise ChatError('请先完成配对。')
         return True
