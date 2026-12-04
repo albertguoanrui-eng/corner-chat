@@ -21,6 +21,9 @@ export default class CornerChatPreferences extends ExtensionPreferences {
         const corner = new Adw.ComboRow({title: '浮窗位置',
             model: Gtk.StringList.new(['右下角', '左下角', '右上角', '左上角'])});
         settings.bind('corner', corner, 'selected', Gio.SettingsBindFlags.DEFAULT);
+        const resetPosition = new Gtk.Button({label: '归位', valign: Gtk.Align.CENTER});
+        resetPosition.connect('clicked', () => settings.reset('custom-position'));
+        corner.add_suffix(resetPosition);
         group.add(corner);
 
         const shortcut = new Adw.EntryRow({title: '隐藏或打开角聊的快捷键',

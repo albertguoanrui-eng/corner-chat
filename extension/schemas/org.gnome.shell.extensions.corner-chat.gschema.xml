@@ -10,5 +10,9 @@
       <default>0</default>
       <summary>屏幕角落</summary>
     </key>
+    <key name="custom-position" type="(bii)">
+      <default>(false, 0, 0)</default>
+      <summary>自由拖动后的位置</summary>
+    </key>
   </schema>
 </schemalist>

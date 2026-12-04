@@ -12,7 +12,16 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const SERVICE = 'io.github.CornerChat';
 const PATH = '/io/github/CornerChat';
 const KEY = 'toggle-chat';
+const POSITION_KEY = 'custom-position';
 const AUTO_HIDE_DELAY_MS = 450;
+const EDGE_MARGIN = 16;
+
+function fitPosition(area, width, height, x, y) {
+    return [
+        Math.max(area.x + EDGE_MARGIN, Math.min(x, area.x + area.width - width - EDGE_MARGIN)),
+        Math.max(area.y + EDGE_MARGIN, Math.min(y, area.y + area.height - height - EDGE_MARGIN)),
+    ];
+}
 
 function column(style_class = '') {
     return new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style_class});
@@ -75,6 +84,8 @@ export default class CornerChat extends Extension {
         this._busy = false;
         this._scrollIdle = 0;
         this._autoHide = 0;
+        this._drag = null;
+        this._viewPointer = null;
         this._generation = (this._generation ?? 0) + 1;
 
         this._root = column('corner-chat');
@@ -90,7 +101,11 @@ export default class CornerChat extends Extension {
         });
         this._buildFrame();
         Main.layoutManager.addTopChrome(this._root, {trackFullscreen: false});
-        this._cornerSignal = this._settings.connect('changed::corner', () => this._place());
+        this._cornerSignal = this._settings.connect('changed::corner', () => {
+            this._settings.reset(POSITION_KEY);
+            this._place();
+        });
+        this._positionSignal = this._settings.connect(`changed::${POSITION_KEY}`, () => this._place());
         this._monitorSignal = Main.layoutManager.connect('monitors-changed', () => this._place());
         this._areaSignal = global.display.connect('workareas-changed', () => this._place());
         Main.wm.addKeybinding(KEY, this._settings, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
@@ -107,6 +122,7 @@ export default class CornerChat extends Extension {
     disable() {
         this._generation++;
         this._mode = 'hidden';
+        this._drag?.gesture.cancel();
         this._cancelAutoHide();
         if (this._poll)
             GLib.Source.remove(this._poll);
@@ -117,6 +133,7 @@ export default class CornerChat extends Extension {
         this._cancellable.cancel();
         Main.wm.removeKeybinding(KEY);
         this._settings.disconnect(this._cornerSignal);
+        this._settings.disconnect(this._positionSignal);
         Main.layoutManager.disconnect(this._monitorSignal);
         global.display.disconnect(this._areaSignal);
         global.stage.disconnect(this._escapeSignal);
@@ -136,6 +153,7 @@ export default class CornerChat extends Extension {
         this._pill = new St.Button({child: preview, accessible_name: '打开角聊', can_focus: true,
             style_class: 'corner-chat-pill'});
         this._pill.connect('clicked', () => this._setMode('open'));
+        this._makeDraggable(this._pill);
         this._root.add_child(this._pill);
 
         this._panel = column('corner-chat-panel');
@@ -143,7 +161,13 @@ export default class CornerChat extends Extension {
         this._panel.track_hover = true;
         this._panel.connect('notify::hover', () => {
             this._cancelAutoHide();
-            if (this._mode !== 'open' || this._panel.hover)
+            const viewPointer = this._viewPointer;
+            this._viewPointer = null;
+            if (this._mode !== 'open' || this._panel.hover || this._drag)
+                return;
+            // Changing views can shrink the panel without the mouse having moved.
+            const [x, y] = global.get_pointer();
+            if (viewPointer && x === viewPointer[0] && y === viewPointer[1])
                 return;
             this._autoHide = GLib.timeout_add(GLib.PRIORITY_DEFAULT, AUTO_HIDE_DELAY_MS, () => {
                 this._autoHide = 0;
@@ -155,9 +179,10 @@ export default class CornerChat extends Extension {
         this._back = iconButton('go-previous-symbolic', '会话列表', () => this._go('list'));
         header.add_child(this._back);
         this._title = label('角聊', 'corner-chat-title');
-        this._title.x_expand = true;
         this._title.y_align = Clutter.ActorAlign.CENTER;
-        header.add_child(this._title);
+        const titleArea = new St.Bin({child: this._title, x_expand: true, reactive: true});
+        this._makeDraggable(titleArea);
+        header.add_child(titleArea);
         header.add_child(iconButton('emblem-system-symbolic', '设置', () => {
             this._setMode('pill');
             this.openPreferences();
@@ -172,6 +197,36 @@ export default class CornerChat extends Extension {
         this._root.add_child(this._panel);
     }
 
+    _makeDraggable(actor) {
+        actor.set_cursor_type(Clutter.CursorType.GRAB);
+        const pan = new Clutter.PanGesture({begin_threshold: 6, required_button: Clutter.BUTTON_PRIMARY});
+        pan.connect('recognize', gesture => {
+            const start = gesture.get_begin_centroid_abs();
+            this._drag = {gesture, x: this._root.x - start.x, y: this._root.y - start.y};
+            this._cancelAutoHide();
+            actor.set_cursor_type(Clutter.CursorType.GRABBING);
+        });
+        pan.connect('pan-update', gesture => {
+            const point = gesture.get_centroid_abs();
+            this._root.set_position(this._drag.x + point.x, this._drag.y + point.y);
+        });
+        pan.connect('end', () => {
+            this._drag = null;
+            actor.set_cursor_type(Clutter.CursorType.GRAB);
+            const index = global.display.get_current_monitor();
+            const area = Main.layoutManager.getWorkAreaForMonitor(index);
+            const [x, y] = fitPosition(area, this._root.width, this._root.height, this._root.x, this._root.y);
+            this._settings.set_value(POSITION_KEY, new GLib.Variant('(bii)', [true, Math.round(x), Math.round(y)]));
+            this._place();
+        });
+        pan.connect('cancel', () => {
+            this._drag = null;
+            actor.set_cursor_type(Clutter.CursorType.GRAB);
+            this._place();
+        });
+        actor.add_action(pan);
+    }
+
     _toggle() {
         if (this._mode === 'hidden') {
             this._monitor = global.display.get_current_monitor();
@@ -183,6 +238,10 @@ export default class CornerChat extends Extension {
 
     _setMode(mode) {
         const wasOpen = this._mode === 'open';
+        if (mode !== this._mode) {
+            this._drag?.gesture.cancel();
+            this._viewPointer = null;
+        }
         this._mode = mode;
         if (mode === 'open' && !wasOpen) {
             this._originalWindow = global.display.focus_window;
@@ -234,18 +293,21 @@ export default class CornerChat extends Extension {
     }
 
     _place() {
-        if (this._mode === 'hidden')
+        if (this._mode === 'hidden' || this._drag)
             return;
-        const index = Main.layoutManager.monitors[this._monitor] ?
-            this._monitor : Main.layoutManager.primaryIndex;
+        const [custom, x, y] = this._settings.get_value(POSITION_KEY).deepUnpack();
+        const monitors = Main.layoutManager.monitors;
+        const preferred = custom ? monitors.findIndex(monitor =>
+            x >= monitor.x && x < monitor.x + monitor.width &&
+            y >= monitor.y && y < monitor.y + monitor.height) : this._monitor;
+        const index = monitors[preferred] ? preferred : Main.layoutManager.primaryIndex;
         if (index < 0)
             return;
         const area = Main.layoutManager.getWorkAreaForMonitor(index);
         const corner = this._settings.get_uint('corner');
-        const margin = 16;
         let width;
         if (this._mode === 'open') {
-            width = Math.min(374, area.width - 2 * margin);
+            width = Math.min(374, area.width - 2 * EDGE_MARGIN);
             this._scroll?.set_height(Math.max(84, Math.min(232, area.height - 170)));
         } else {
             [, width] = this._pill.get_preferred_width(-1);
@@ -254,11 +316,14 @@ export default class CornerChat extends Extension {
         const [, height] = this._root.get_preferred_height(width);
         const right = corner === 0 || corner === 2;
         const bottom = corner < 2;
-        this._root.set_position(area.x + (right ? area.width - width - margin : margin),
-            area.y + (bottom ? Math.max(margin, area.height - height - margin) : margin));
+        const targetX = custom ? x : right ? area.x + area.width : area.x;
+        const targetY = custom ? y : bottom ? area.y + area.height : area.y;
+        this._root.set_position(...fitPosition(area, width, height, targetX, targetY));
     }
 
     _go(view, peerId = '') {
+        this._cancelAutoHide();
+        this._viewPointer = global.get_pointer();
         this._view = view;
         this._peer = peerId;
         if (view === 'thread')
