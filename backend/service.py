@@ -32,6 +32,7 @@ def main():
     chat.start()
     pool = ThreadPoolExecutor(max_workers=4)
     loop = GLib.MainLoop()
+    quit_invocation = None
 
     def request(action, args):
         if action == 'snapshot':
@@ -67,7 +68,13 @@ def main():
         invocation.return_value(GLib.Variant('(s)', (json.dumps(response, ensure_ascii=False),)))
 
     def on_request(_connection, _sender, _path, _interface, _method, parameters, invocation):
-        pool.submit(reply, invocation, *parameters.unpack())
+        nonlocal quit_invocation
+        action, payload = parameters.unpack()
+        if action == 'quit':
+            quit_invocation = invocation
+            loop.quit()
+            return
+        pool.submit(reply, invocation, action, payload)
 
     conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     conn.set_exit_on_close(True)
@@ -76,10 +83,13 @@ def main():
                                             None, lambda *_: loop.quit())
     GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
     loop.run()
-    Gio.bus_unown_name(name_id)
-    pool.shutdown()
     chat.server.shutdown()
     chat.server.server_close()
+    pool.shutdown()
+    if quit_invocation:
+        quit_invocation.return_value(GLib.Variant('(s)', ('{"data":true}',)))
+        conn.flush_sync(None)
+    Gio.bus_unown_name(name_id)
 
 
 if __name__ == '__main__':

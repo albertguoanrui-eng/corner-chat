@@ -15,6 +15,9 @@ const KEY = 'toggle-chat';
 const POSITION_KEY = 'custom-position';
 const AUTO_HIDE_DELAY_MS = 450;
 const EDGE_MARGIN = 16;
+const WINDOW_INTERFACE = `<node><interface name="io.github.CornerChat.Window">
+    <method name="Show"><arg type="b" direction="out"/></method>
+</interface></node>`;
 
 function fitPosition(area, width, height, x, y) {
     return [
@@ -74,7 +77,7 @@ export default class CornerChat extends Extension {
         this._settings = this.getSettings();
         this._cancellable = new Gio.Cancellable();
         this._state = {nick: '', peers: [], messages: []};
-        this._drafts = new Map();
+        this._drafts ??= new Map();
         this._mode = 'pill';
         this._view = 'list';
         this._peer = '';
@@ -82,6 +85,7 @@ export default class CornerChat extends Extension {
         this._monitor = Main.layoutManager.primaryIndex;
         this._syncing = false;
         this._busy = false;
+        this._quitting = false;
         this._scrollIdle = 0;
         this._autoHide = 0;
         this._drag = null;
@@ -96,7 +100,10 @@ export default class CornerChat extends Extension {
             const focus = global.stage.get_key_focus();
             if (!focus || !this._root.contains(focus))
                 return Clutter.EVENT_PROPAGATE;
-            this._setMode('pill');
+            if (this._options.visible)
+                this._setOptions(false);
+            else
+                this._setMode('pill');
             return Clutter.EVENT_STOP;
         });
         this._buildFrame();
@@ -110,6 +117,16 @@ export default class CornerChat extends Extension {
         this._areaSignal = global.display.connect('workareas-changed', () => this._place());
         Main.wm.addKeybinding(KEY, this._settings, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
             Shell.ActionMode.NORMAL, () => this._toggle());
+        this._windowEndpoint = Gio.DBusExportedObject.wrapJSObject(WINDOW_INTERFACE, {
+            Show: () => {
+                if (this._quitting)
+                    return false;
+                if (this._mode !== 'open')
+                    this._setMode('open');
+                return true;
+            },
+        });
+        this._windowEndpoint.export(Gio.DBus.session, `${PATH}/Window`);
 
         this._setMode('pill');
         this._refresh();
@@ -122,6 +139,8 @@ export default class CornerChat extends Extension {
     disable() {
         this._generation++;
         this._mode = 'hidden';
+        this._windowEndpoint.unexport();
+        this._windowEndpoint = null;
         this._drag?.gesture.cancel();
         this._cancelAutoHide();
         if (this._poll)
@@ -163,7 +182,7 @@ export default class CornerChat extends Extension {
             this._cancelAutoHide();
             const viewPointer = this._viewPointer;
             this._viewPointer = null;
-            if (this._mode !== 'open' || this._panel.hover || this._drag)
+            if (this._mode !== 'open' || this._panel.hover || this._drag || this._quitting)
                 return;
             // Changing views can shrink the panel without the mouse having moved.
             const [x, y] = global.get_pointer();
@@ -183,12 +202,19 @@ export default class CornerChat extends Extension {
         const titleArea = new St.Bin({child: this._title, x_expand: true, reactive: true});
         this._makeDraggable(titleArea);
         header.add_child(titleArea);
-        header.add_child(iconButton('emblem-system-symbolic', '设置', () => {
+        const more = iconButton('view-more-symbolic', '更多', () => this._setOptions(!this._options.visible));
+        header.add_child(more);
+        header.add_child(iconButton('window-minimize-symbolic', '收起', () => this._setMode('pill')));
+        header.add_child(iconButton('window-close-symbolic', '关闭窗口', () => this._setMode('hidden')));
+        this._panel.add_child(header);
+        this._options = new St.BoxLayout({style_class: 'corner-chat-actions', visible: false});
+        this._settingsButton = button('设置', () => {
             this._setMode('pill');
             this.openPreferences();
-        }));
-        header.add_child(iconButton('window-minimize-symbolic', '收起', () => this._setMode('pill')));
-        this._panel.add_child(header);
+        });
+        this._options.add_child(this._settingsButton);
+        this._options.add_child(button('退出角聊', () => this._quit()));
+        this._panel.add_child(this._options);
         this._content = column();
         this._panel.add_child(this._content);
         this._notice = label('', 'corner-chat-notice');
@@ -236,6 +262,17 @@ export default class CornerChat extends Extension {
         }
     }
 
+    _setOptions(visible) {
+        this._cancelAutoHide();
+        this._viewPointer = global.get_pointer();
+        this._options.visible = visible;
+        this._place();
+        if (visible)
+            this._settingsButton.grab_key_focus();
+        else
+            this._focus();
+    }
+
     _setMode(mode) {
         const wasOpen = this._mode === 'open';
         if (mode !== this._mode) {
@@ -258,6 +295,7 @@ export default class CornerChat extends Extension {
         if (wasOpen && mode !== 'open') {
             this._cancelAutoHide();
             this._returnFocus();
+            this._options.hide();
         }
         this._root.visible = mode !== 'hidden';
         this._panel.visible = mode === 'open';
@@ -562,14 +600,20 @@ export default class CornerChat extends Extension {
 
     async _request(action, args) {
         const generation = this._generation;
+        const quitting = action === 'quit';
         const result = await new Promise((resolve, reject) => {
             Gio.DBus.session.call(SERVICE, PATH, SERVICE, 'Request',
                 new GLib.Variant('(ss)', [action, JSON.stringify(args)]), null,
-                Gio.DBusCallFlags.NONE, 8000, this._cancellable, (bus, result) => {
+                quitting ? Gio.DBusCallFlags.NO_AUTO_START : Gio.DBusCallFlags.NONE,
+                8000, this._cancellable, (bus, result) => {
                     try {
                         resolve(bus.call_finish(result).deepUnpack()[0]);
-                    } catch {
-                        reject(new Error('本机聊天服务暂不可用。'));
+                    } catch (error) {
+                        if (quitting && (error.matches(Gio.DBusError, Gio.DBusError.NAME_HAS_NO_OWNER) ||
+                            error.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN)))
+                            resolve('{"data":true}');
+                        else
+                            reject(new Error('本机聊天服务暂不可用。'));
                     }
                 });
         });
@@ -579,6 +623,26 @@ export default class CornerChat extends Extension {
         if (response.error)
             throw new Error(response.error);
         return response.data;
+    }
+
+    _quit() {
+        if (this._quitting)
+            return;
+        if (this._busy) {
+            this._setNotice('请等当前操作完成后再退出。');
+            return;
+        }
+        this._perform(async () => {
+            this._quitting = true;
+            this._cancelAutoHide();
+            try {
+                await this._request('quit', {});
+                Main.extensionManager.disableExtension(this.uuid);
+            } catch (error) {
+                this._quitting = false;
+                throw error;
+            }
+        });
     }
 
     async _perform(operation) {
@@ -599,7 +663,7 @@ export default class CornerChat extends Extension {
     }
 
     async _refresh() {
-        if (this._syncing)
+        if (this._syncing || this._quitting)
             return;
         this._syncing = true;
         const generation = this._generation;
